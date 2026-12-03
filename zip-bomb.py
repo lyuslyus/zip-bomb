@@ -1,192 +1,224 @@
-#!/usb/bin/env python3
+#!/usr/bin/env python3
 
-import zlib
-import zipfile
-import math
-import os
-import shutil
-import sys
-import time
 import argparse
+import os
+import tempfile
+import time
+import zipfile
 
-def generate_dummy_file(filename, size):
-	with open(filename,'w') as dummy:
-		dummy.write((size*1024*1024)*'0')
+CHUNK_SIZE = 1024 * 1024
+MAX_SIZE_MB = 10_000
 
 
-def make_copies_and_compress(zf, infile, n_copies):
-	for i in range(n_copies):
-		extension = infile[infile.rfind('.')+1:]
-		basename = infile[:infile.rfind('.')]
-		f_name = '%s-%d.%s' % (basename,i,extension)
-		shutil.copy(infile,f_name)
-		zf.write(f_name, compress_type=zipfile.ZIP_DEFLATED)
-		os.remove(f_name)
+def generate_dummy_file(filename, size_mb):
+    """Create a dummy file in bounded memory chunks."""
+    remaining = size_mb * 1024 * 1024
+    chunk = b"0" * CHUNK_SIZE
+
+    with open(filename, "wb") as dummy:
+        while remaining:
+            block = chunk if remaining >= CHUNK_SIZE else chunk[:remaining]
+            dummy.write(block)
+            remaining -= len(block)
 
 
 def add_file_to_zip(zf, path, include_dir=True):
-	"""Add directory to zip file"""
-	if os.path.isfile(path):
-		zf.write(path, compress_type=zipfile.ZIP_DEFLATED)
-	elif os.path.isdir(path):
-		for root, dirs, files in os.walk(path):
-			arc_root = root
-			if not include_dir:
-				arc_root = root[len(path):]
-				if arc_root.startswith(os.sep):
-					arc_root = arc_root[1:]
-			for file in files:
-				zf.write(os.path.join(root, file), arcname=os.path.join(arc_root, file))
+    """Add a file or directory to an open ZIP archive."""
+    if os.path.isfile(path):
+        zf.write(path, arcname=os.path.basename(path) if not include_dir else None,
+                 compress_type=zipfile.ZIP_DEFLATED)
+    elif os.path.isdir(path):
+        for root, dirs, files in os.walk(path):
+            dirs.sort()
+            files.sort()
+            arc_root = root
+            if not include_dir:
+                arc_root = os.path.relpath(root, path)
+                if arc_root == os.curdir:
+                    arc_root = ""
+
+            for filename in files:
+                source = os.path.join(root, filename)
+                arcname = os.path.join(arc_root, filename) if arc_root else filename
+                zf.write(source, arcname=arcname,
+                         compress_type=zipfile.ZIP_DEFLATED)
 
 
-def make_zip_flat(size, out_file, include_dirs, include_files):
-	"""
-	Creates flat zip file without nested zips.
-	Zip contains n files each of size size/n and is saved in out_file.
-	"""
-	dummy_name_format = 'dummy{}.txt'
+def write_repeated_zip_entries(zf, source_zip, count):
+    """Read a source ZIP once per entry, avoiding temporary copy files."""
+    with open(source_zip, "rb") as source:
+        data = source.read()
 
-	files_nb = int(size / 100)
-	file_size = int(size / files_nb)
-	last_file_size = size - (file_size * files_nb)
-
-	if os.path.isfile(out_zip_file):
-		os.remove(out_zip_file)
-
-	zf = zipfile.ZipFile(out_file, mode='w', allowZip64=True)
-
-	# Include selected dirs
-	for f in include_dirs:
-		add_file_to_zip(zf, f, include_dir=False)
-	for f in include_files:
-		add_file_to_zip(zf, f)
-
-	# Generate and add dummy big files
-	if files_nb > 0:
-		for i in range(files_nb):
-			dummy_name = dummy_name_format.format(i)
-			if i == 0:
-				generate_dummy_file(dummy_name, file_size)
-			else:
-				os.rename(dummy_name_format.format(i-1), dummy_name)
-			zf.write(dummy_name, compress_type=zipfile.ZIP_DEFLATED)
-		os.remove(dummy_name)
+    for index in range(count):
+        zf.writestr(f"layer-{index}.zip", data,
+                    compress_type=zipfile.ZIP_DEFLATED)
 
 
-	if last_file_size > 0:
-		dummy_name = dummy_name_format.format(files_nb)
-		generate_dummy_file(dummy_name, last_file_size)
-		zf.write(dummy_name, compress_type=zipfile.ZIP_DEFLATED)
-		os.remove(dummy_name)
-	zf.close()
-	return files_nb * file_size
+def make_zip_flat(size_mb, out_file, include_dirs, include_files):
+    """Create a flat ZIP with approximately the requested decompressed size."""
+    file_count = max(1, int(size_mb / 100))
+    base_size = size_mb // file_count
+    remainder = size_mb - base_size * file_count
+
+    with zipfile.ZipFile(out_file, "w", allowZip64=True,
+                         compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in include_dirs:
+            add_file_to_zip(zf, path, include_dir=False)
+        for path in include_files:
+            add_file_to_zip(zf, path)
+
+        with tempfile.TemporaryDirectory(prefix="zip-bomb-") as temp_dir:
+            for index in range(file_count):
+                entry_size = base_size + (1 if index < remainder else 0)
+                if entry_size == 0:
+                    continue
+
+                dummy_name = os.path.join(temp_dir, f"dummy-{index}.txt")
+                generate_dummy_file(dummy_name, entry_size)
+
+                with open(dummy_name, "rb") as dummy:
+                    with zf.open(f"dummy-{index}.txt", "w",
+                                 force_zip64=True) as destination:
+                        while block := dummy.read(CHUNK_SIZE):
+                            destination.write(block)
+
+    return sum(base_size + (1 if index < remainder else 0)
+               for index in range(file_count))
 
 
 def get_files_depth_and_size(total_size):
-	"""
-	Finds a pair of files depth and file size close to given size.
-	Idea is to keep both values balanced so there is no situation
-	in which there is gazillion files of size 2MB or one file of 1TB
-	"""
-	files_nb = 1
-	file_size = 10
-	actual_size = files_nb**files_nb * file_size
-	while actual_size < total_size:
-		# depth
-		inc_files_nb = files_nb + 1
-		if inc_files_nb**inc_files_nb * file_size < total_size:
-			files_nb = inc_files_nb
-		# file size
-		new_file_size = int(total_size / (files_nb**files_nb))
-		if new_file_size > 2 * file_size:
-			file_size *= 2
-		elif new_file_size == file_size:
-			file_size += 1
-		else:
-			file_size = new_file_size
-		actual_size = files_nb**files_nb * file_size
-	return files_nb, file_size
+    """Find a bounded depth and file size for nested archives."""
+    depth = 1
+    file_size = 10
+
+    while depth ** depth * file_size < total_size:
+        candidate_depth = depth + 1
+        if candidate_depth ** candidate_depth * file_size < total_size:
+            depth = candidate_depth
+
+        candidate_file_size = int(total_size / (depth ** depth))
+        if candidate_file_size > 2 * file_size:
+            file_size *= 2
+        elif candidate_file_size == file_size:
+            file_size += 1
+        else:
+            file_size = candidate_file_size
+
+    return depth, file_size
 
 
-def make_zip_nested(size_MB, out_zip_file, include_dirs, include_files):
-	"""
-	Creates nested zip file (zip file of zip files of zip files etc.).
-	"""
-	if size_MB < 500:
-		print('Warning: too small size, using flat mode.')
-		return make_zip_flat(size_MB, out_zip_file)
+def make_zip_nested(size_mb, out_zip_file, include_dirs, include_files):
+    """Create a nested ZIP archive in a temporary directory."""
+    if size_mb < 500:
+        print("Warning: too small for nested mode; using flat mode.")
+        actual_size = make_zip_flat(size_mb, out_zip_file,
+                                    include_dirs, include_files)
+        return actual_size
 
-	depth, file_size = get_files_depth_and_size(size_MB)
-	actual_size = depth**depth*file_size 
-	print('Warning: Using nested mode. Actual size may differ from given.')
+    depth, file_size = get_files_depth_and_size(size_mb)
+    actual_size = depth ** depth * file_size
 
-	# Prototype zip file
-	dummy_name = 'dummy.txt'
-	generate_dummy_file(dummy_name, file_size)
-	zf = zipfile.ZipFile('1.zip', mode='w', allowZip64=True)
-	zf.write(dummy_name, compress_type=zipfile.ZIP_DEFLATED)
-	zf.close()
-	os.remove(dummy_name)
+    if depth > 8:
+        raise ValueError("Calculated nesting depth is unsafe")
 
-	for i in range(1,depth+1):
-		zf = zipfile.ZipFile('%d.zip'%(i+1), mode='w', allowZip64=True)
-		make_copies_and_compress(zf, '%d.zip'%i,depth)
-		os.remove('%d.zip'%i)
-		if i == depth:
-			# Include selected dirs
-			for f in include_dirs:
-				add_file_to_zip(zf, f, include_dir=False)
-			for f in include_files:
-				add_file_to_zip(zf, f)
-		zf.close()
-	if os.path.isfile(out_zip_file):
-		os.remove(out_zip_file)
-	os.rename('%d.zip'%(depth+1),out_zip_file)
-	return actual_size
+    print("Warning: using nested mode; actual size may differ from the request.")
+
+    with tempfile.TemporaryDirectory(prefix="zip-bomb-") as temp_dir:
+        dummy_name = os.path.join(temp_dir, "dummy.txt")
+        first_zip = os.path.join(temp_dir, "1.zip")
+
+        generate_dummy_file(dummy_name, file_size)
+        with zipfile.ZipFile(first_zip, "w", allowZip64=True,
+                             compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(dummy_name, arcname="dummy.txt",
+                     compress_type=zipfile.ZIP_DEFLATED)
+
+        previous_zip = first_zip
+        for layer in range(1, depth + 1):
+            current_zip = os.path.join(temp_dir, f"{layer + 1}.zip")
+            with zipfile.ZipFile(current_zip, "w", allowZip64=True,
+                                 compression=zipfile.ZIP_DEFLATED) as zf:
+                write_repeated_zip_entries(zf, previous_zip, depth)
+
+                if layer == depth:
+                    for path in include_dirs:
+                        add_file_to_zip(zf, path, include_dir=False)
+                    for path in include_files:
+                        add_file_to_zip(zf, path)
+
+            previous_zip = current_zip
+
+        if os.path.exists(out_zip_file):
+            os.remove(out_zip_file)
+        os.replace(previous_zip, out_zip_file)
+
+    return actual_size
 
 
 def help_epilog():
-	return """mode of compression options:
+    return """mode of compression options:
   flat - flat zip file with contents
-  nested - nested zip file, zip of zips of zips ... (much smaller) """
+  nested - nested zip file, zip of zips of zips ... (much smaller)"""
 
 
 def check_size(value):
-    ivalue = int(value)
+    try:
+        ivalue = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("size must be an integer")
+
     if ivalue < 100:
-        raise argparse.ArgumentTypeError("%s is an invalid value (< 100)." % value)
+        raise argparse.ArgumentTypeError(f"{value} is invalid (< 100).")
+    if ivalue > MAX_SIZE_MB:
+        raise argparse.ArgumentTypeError(
+            f"{value} is invalid (maximum is {MAX_SIZE_MB} MB).")
     return ivalue
 
 
 def parser():
-	parser = argparse.ArgumentParser(description='Creates ZIP bomb archive.',
-				formatter_class=argparse.RawDescriptionHelpFormatter, epilog=help_epilog())
-	parser.add_argument('-d', '--dirs', action='store',
-		help='add directory contents to ZIP file. multiple directiroes separated with comma', default='')
-	parser.add_argument('-f', '--files', action='store',
-		help='add files (can be directory) to ZIP file. multiple files separated with comma', default='')
-	parser.add_argument('mode', help='mode of compression. see choices description below', choices=('flat', 'nested'))
-	parser.add_argument('size', help='decompression size in MB', type=check_size)
-	parser.add_argument('out_zip_file', help='path to destination file')
+    argument_parser = argparse.ArgumentParser(
+        description="Creates a ZIP archive for decompression testing.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=help_epilog())
+    argument_parser.add_argument(
+        "-d", "--dirs", action="store",
+        help="comma-separated directories to add; contents are stored without the top directory",
+        default="")
+    argument_parser.add_argument(
+        "-f", "--files", action="store",
+        help="comma-separated files or directories to add",
+        default="")
+    argument_parser.add_argument(
+        "mode", choices=("flat", "nested"),
+        help="mode of compression")
+    argument_parser.add_argument(
+        "size", type=check_size,
+        help="approximate decompression size in MB")
+    argument_parser.add_argument(
+        "out_zip_file", help="path to destination file")
 
-	return parser.parse_args()
+    return argument_parser.parse_args()
 
 
-if __name__ == '__main__':
+def main():
+    args = parser()
+    include_dirs = [item.strip() for item in args.dirs.split(",") if item.strip()] 
+    include_files = [item.strip() for item in args.files.split(",") if item.strip()]
 
-	args = parser()
+    start_time = time.time()
+    if args.mode == "flat":
+        actual_size = make_zip_flat(args.size, args.out_zip_file,
+                                    include_dirs, include_files)
+    else:
+        actual_size = make_zip_nested(args.size, args.out_zip_file,
+                                      include_dirs, include_files)
+    elapsed = time.time() - start_time
 
-	out_zip_file = args.out_zip_file
+    compressed_size = os.path.getsize(args.out_zip_file) / 1024.0
+    print(f"Compressed File Size: {compressed_size:.2f} KB")
+    print(f"Size After Decompression: {actual_size} MB")
+    print(f"Generation Time: {elapsed:.2f}s")
 
-	include_dirs = [d.strip() for d in args.dirs.strip().split(',') if d != '']
-	include_files = [d.strip() for d in args.files.strip().split(',') if d != '']
 
-	start_time = time.time()
-	if args.mode == 'flat':
-		actual_size = make_zip_flat(args.size, out_zip_file, include_dirs, include_files)
-	else:
-		actual_size = make_zip_nested(args.size, out_zip_file, include_dirs, include_files)
-	end_time = time.time()
-	print('Compressed File Size: %.2f KB'%(os.stat(out_zip_file).st_size/1024.0))
-	print('Size After Decompression: %d MB'%actual_size)
-	print('Generation Time: %.2fs'%(end_time - start_time))
+if __name__ == "__main__":
+    main()
